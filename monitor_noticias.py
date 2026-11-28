@@ -37,6 +37,7 @@ URL_NOTICIAS = "https://www.complicitclergy.com/news/"
 # Palavras-chave em INGLÊS (idioma original do site).
 PALAVRAS_CHAVE = [
 "abuse",
+"betrayal",
 "climate change",
 "Communism",
 "Communist",
