@@ -36,6 +36,7 @@ URL_NOTICIAS = "https://www.complicitclergy.com/news/"
 
 # Palavras-chave em INGLÊS (idioma original do site).
 PALAVRAS_CHAVE = [
+"abortion",
 "abuse",
 "betrayal",
 "climate change",
@@ -53,6 +54,7 @@ PALAVRAS_CHAVE = [
 "Panentheism",
 "pope leo",
 "Postconciliar Rome",
+"pedophile",
 "pachamama",
 "same-sex",
 "sex",
