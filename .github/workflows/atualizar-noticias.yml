@@ -1,28 +1,30 @@
-Atualizar notícias yml
-
-
-name: Atualizar notícias filtradas
+name: Atualizar noticias filtradas
 
 on:
   schedule:
-    # Roda todo dia às 09:00 UTC (06:00 horário de Brasília)
+    # Roda todo dia as 09:00 UTC (06:00 horario de Brasilia)
     - cron: "0 9 * * *"
-  workflow_dispatch: {}   # permite rodar manualmente pela aba "Actions" no GitHub
+  # Permite rodar manualmente pela aba Actions no GitHub
+  workflow_dispatch: {}
+  # Dispara assim que voce colar conteudo em entrada_manual.html e salvar
   push:
     paths:
-      - "entrada_manual.html"   # dispara assim que você colar conteúdo manual e salvar
+      - "entrada_manual.html"
 
 permissions:
   contents: write
-  issues: write   # necessário para o robô poder criar os avisos (bloqueio / volume)
-  pages: write    # necessário para publicar o site no GitHub Pages
-  id-token: write # exigido pelo passo de publicação do GitHub Pages
+  issues: write
+  pages: write
+  id-token: write
 
 jobs:
   atualizar:
     runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Baixar o repositório
+      - name: Baixar o repositorio
         uses: actions/checkout@v4
 
       - name: Configurar Python
@@ -30,7 +32,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Instalar dependências
+      - name: Instalar dependencias
         run: pip install requests beautifulsoup4 deep-translator
 
       - name: Rodar script de monitoramento
@@ -39,18 +41,19 @@ jobs:
           MYMEMORY_EMAIL: ${{ secrets.MYMEMORY_EMAIL }}
         run: python monitor_noticias.py
 
-      - name: Publicar mudanças (docs/noticias.json)
+      - name: Salvar mudancas no repositorio
         run: |
           git config user.name "github-actions"
           git config user.email "actions@github.com"
           git add docs/noticias.json entrada_manual.html
-          git diff --quiet --cached || git commit -m "Atualiza noticias.json [automático]"
+          git diff --quiet --cached || git commit -m "Atualiza noticias.json [automatico]"
           git push
 
-      - name: Preparar publicação do GitHub Pages
-        uses: actions/upload-pages-artifact@v3
+      - name: Preparar publicacao do GitHub Pages
+        uses: actions/upload-pages-artifact@v4
         with:
           path: docs
 
       - name: Publicar no GitHub Pages
+        id: deployment
         uses: actions/deploy-pages@v4
