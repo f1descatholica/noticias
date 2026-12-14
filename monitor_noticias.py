@@ -83,34 +83,59 @@ LIMITE_INICIAL_VOLUME = 300   # primeiro aviso de volume acontece a partir daqui
 PASSO_VOLUME = 25             # e se repete a cada 25 notícias acumuladas depois disso
 DIAS_PARA_AVISO_BLOQUEIO = 3  # avisa a cada N execuções seguidas com a página "vazia"
 
+# Regras da fila de notícias pendentes de tradução
+MAX_TENTATIVAS_TRADUCAO = 5     # depois disso o robô para de insistir naquela notícia
+FALHAS_SEGUIDAS_PARA_PARAR = 2  # se a tradução falhar N vezes seguidas, interrompe a execução
+
 _tradutor_google = GoogleTranslator(source="en", target="pt")
-_tradutor_mymemory = MyMemoryTranslator(source="en-GB", target="pt-BR")
+
+# E-mail (opcional) que faz o MyMemory aumentar a cota gratuita diária.
+# Vem do segredo MYMEMORY_EMAIL do GitHub; se não existir, funciona sem ele.
+_email_mymemory = os.environ.get("MYMEMORY_EMAIL", "").strip()
+if _email_mymemory:
+    _tradutor_mymemory = MyMemoryTranslator(source="en-GB", target="pt-BR", email=_email_mymemory)
+else:
+    _tradutor_mymemory = MyMemoryTranslator(source="en-GB", target="pt-BR")
 
 
 # ===================== TRADUÇÃO (Google -> MyMemory -> original) =====================
 
-def traduzir(texto: str) -> str:
+def _resposta_valida(resultado) -> bool:
+    """Rejeita resposta vazia e o aviso de cota do MyMemory, que às vezes vem no lugar da tradução."""
+    if not resultado or not str(resultado).strip():
+        return False
+    return "MYMEMORY WARNING" not in str(resultado).upper()
+
+
+def traduzir(texto: str):
     """
     Traduz inglês -> português.
     1) tenta Google Translate (gratuito, via deep-translator)
     2) se falhar, tenta MyMemory (gratuito, via deep-translator)
-    3) se os dois falharem, devolve o texto original (nunca trava o robô)
+    3) se os dois falharem, devolve None: quem chamou decide o que fazer
+       (a notícia fica pendente e NÃO é publicada sem tradução)
     """
     texto = texto.strip()
     if not texto:
         return texto
 
     try:
-        return _tradutor_google.translate(texto)
+        resultado = _tradutor_google.translate(texto)
+        if _resposta_valida(resultado):
+            return resultado
+        print("  [aviso] Google devolveu resposta vazia/inválida; tentando MyMemory...")
     except Exception as e_google:
         print(f"  [aviso] Google falhou ao traduzir trecho ({e_google}); tentando MyMemory...")
 
     try:
-        return _tradutor_mymemory.translate(texto)
+        resultado = _tradutor_mymemory.translate(texto)
+        if _resposta_valida(resultado):
+            return resultado
+        print("  [aviso] MyMemory devolveu resposta vazia/inválida.")
     except Exception as e_mymemory:
-        print(f"  [aviso] MyMemory também falhou ({e_mymemory}); mantendo texto original.")
+        print(f"  [aviso] MyMemory também falhou ({e_mymemory}).")
 
-    return texto
+    return None
 
 
 # ===================== COLETA DA PÁGINA =====================
@@ -175,13 +200,134 @@ def carregar_existente() -> dict:
         try:
             dados = json.loads(ARQUIVO_SAIDA.read_text(encoding="utf-8"))
             dados.setdefault("noticias", [])
+            dados.setdefault("pendentes", [])
             dados.setdefault("controle", {})
             dados["controle"].setdefault("bloqueios_consecutivos", 0)
             dados["controle"].setdefault("ultimo_aviso_volume", 0)
             return dados
         except Exception as e:
             print(f"  [aviso] não consegui ler o JSON existente ({e}); começando do zero.")
-    return {"noticias": [], "controle": {"bloqueios_consecutivos": 0, "ultimo_aviso_volume": 0}}
+    return {"noticias": [], "pendentes": [], "controle": {"bloqueios_consecutivos": 0, "ultimo_aviso_volume": 0}}
+
+
+# ===================== FILA DE PENDENTES (só publica o que foi traduzido) =====================
+
+def criar_pendente(n: dict) -> dict:
+    """Notícia recém-encontrada, ainda sem tradução. Não aparece no blog até ser traduzida."""
+    return {
+        "titulo_original": n["titulo"],
+        "resumo_original": n["resumo"],
+        "link": n["link"],
+        "adicionado_em": datetime.now(timezone.utc).isoformat(),
+        "tentativas": 0,
+        "titulo_pt": None,
+        "resumo_pt": None,
+    }
+
+
+def separar_nao_traduzidas(noticias: list, pendentes: list) -> None:
+    """
+    Notícias já publicadas de execuções antigas, sem marca "traduzido" e com título
+    igual ao original (tradução que tinha falhado), saem da lista publicada e voltam
+    para a fila de pendentes. Altera as duas listas recebidas.
+    """
+    ficam = []
+    movidas = 0
+    for n in noticias:
+        original = n.get("titulo_original")
+        if "traduzido" not in n and original and n.get("titulo", "").strip() == original.strip():
+            pendentes.append({
+                "titulo_original": original,
+                "resumo_original": n.get("resumo", ""),
+                "link": n["link"],
+                "adicionado_em": n.get("adicionado_em", datetime.now(timezone.utc).isoformat()),
+                "tentativas": 0,
+                "titulo_pt": None,
+                "resumo_pt": None,
+            })
+            movidas += 1
+        else:
+            ficam.append(n)
+    noticias[:] = ficam
+    if movidas:
+        print(f"  -> {movidas} notícia(s) que estavam publicadas sem tradução voltaram para a fila de pendentes.")
+
+
+def processar_pendentes(pendentes: list) -> list:
+    """
+    Tenta traduzir as notícias pendentes (título e resumo, guardando o que já deu certo).
+    - Se a tradução falhar FALHAS_SEGUIDAS_PARA_PARAR vezes seguidas, interrompe a execução
+      (serviço recusando pedidos): o restante continua pendente para a próxima vez.
+    - Quando algo falha, o robô faz um teste rápido com uma palavra simples: se o serviço
+      responde, a falha é da notícia e gasta uma tentativa; se não responde, é o serviço
+      fora do ar e nenhuma tentativa é gasta (a notícia não é "punida" por isso).
+    - Notícias que atingem MAX_TENTATIVAS_TRADUCAO ficam paradas, sem publicar.
+    Remove de `pendentes` as que ficaram prontas e devolve essas, no formato de publicação.
+    """
+    prontas = []
+    falharam = []    # notícias que falharam nesta execução
+    falhas_seguidas = 0
+    interrompido = False
+
+    candidatas = [p for p in pendentes if p.get("tentativas", 0) < MAX_TENTATIVAS_TRADUCAO]
+    desistidas = len(pendentes) - len(candidatas)
+    if desistidas:
+        print(f"  -> {desistidas} notícia(s) pendente(s) atingiram o limite de tentativas e ficam paradas (não publicadas).")
+
+    for i, p in enumerate(candidatas, 1):
+        if falhas_seguidas >= FALHAS_SEGUIDAS_PARA_PARAR:
+            interrompido = True
+            break
+
+        print(f"Traduzindo {i}/{len(candidatas)}: {p['titulo_original'][:60]}...")
+
+        if p.get("titulo_pt") is None:
+            titulo_pt = traduzir(p["titulo_original"])
+            if titulo_pt is None:
+                falhas_seguidas += 1
+                falharam.append(p)
+                continue
+            p["titulo_pt"] = titulo_pt
+            falhas_seguidas = 0
+
+        if p.get("resumo_pt") is None:
+            if not p.get("resumo_original"):
+                p["resumo_pt"] = ""
+            else:
+                resumo_pt = traduzir(p["resumo_original"])
+                if resumo_pt is None:
+                    falhas_seguidas += 1
+                    falharam.append(p)
+                    continue
+                p["resumo_pt"] = resumo_pt
+                falhas_seguidas = 0
+
+        prontas.append(p)
+        time.sleep(0.5)
+
+    if falharam:
+        if traduzir("Hello") is not None:
+            for p in falharam:
+                p["tentativas"] = p.get("tentativas", 0) + 1
+        else:
+            print("  [aviso] Os serviços de tradução não responderam nem a um teste simples: "
+                  "tentativas não contabilizadas (problema do serviço, não da notícia).")
+
+    if interrompido:
+        print("  [aviso] Tradução interrompida: os serviços estão recusando pedidos. "
+              "As notícias restantes seguem pendentes (não publicadas) e serão tentadas na próxima execução.")
+
+    ids_prontas = {id(p) for p in prontas}
+    pendentes[:] = [p for p in pendentes if id(p) not in ids_prontas]
+
+    return [{
+        "titulo": p["titulo_pt"],
+        "titulo_original": p["titulo_original"],
+        "resumo": p["resumo_pt"],
+        "link": p["link"],
+        "adicionado_em": p["adicionado_em"],
+        "traduzido": True,
+    } for p in prontas]
 
 
 # ===================== AVISOS (Issue no GitHub = vira email automático) =====================
@@ -304,6 +450,10 @@ def main():
     dados_existentes = carregar_existente()
     noticias_existentes = dados_existentes["noticias"]
     controle = dados_existentes["controle"]
+    pendentes = dados_existentes["pendentes"]
+
+    # Notícias antigas publicadas sem tradução voltam para a fila de pendentes
+    separar_nao_traduzidas(noticias_existentes, pendentes)
 
     # Sinal de possível bloqueio: a página não trouxe NENHUMA notícia
     # reconhecível (diferente de "nenhuma bateu com as palavras-chave").
@@ -318,49 +468,36 @@ def main():
     filtradas = [n for n in todas if bate_palavra_chave(n, PALAVRAS_CHAVE)]
     print(f"  -> {len(filtradas)} notícias batem com as palavras-chave: {PALAVRAS_CHAVE}")
 
-    links_existentes = {n["link"] for n in noticias_existentes}
+    links_existentes = {n["link"] for n in noticias_existentes} | {p["link"] for p in pendentes}
     novas = [n for n in filtradas if n["link"] not in links_existentes]
-    print(f"  -> {len(novas)} são novas (ainda não publicadas).")
+    print(f"  -> {len(novas)} são novas (ainda não vistas pelo robô).")
 
-    if not novas:
-        print("Nenhuma notícia nova hoje. JSON permanece como estava (controle é atualizado).")
-        dados_existentes["ultima_verificacao"] = datetime.now(timezone.utc).isoformat()
-        ARQUIVO_SAIDA.parent.mkdir(parents=True, exist_ok=True)
-        ARQUIVO_SAIDA.write_text(
-            json.dumps(dados_existentes, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        return
+    # Notícias novas entram na fila de pendentes (à frente das mais antigas) e só são
+    # publicadas depois de traduzidas.
+    pendentes[:0] = [criar_pendente(n) for n in novas]
 
-    traduzidas_novas = []
-    for i, n in enumerate(novas, 1):
-        print(f"Traduzindo {i}/{len(novas)}: {n['titulo'][:60]}...")
-        titulo_pt = traduzir(n["titulo"])
-        resumo_pt = traduzir(n["resumo"]) if n["resumo"] else ""
-        traduzidas_novas.append({
-            "titulo": titulo_pt,
-            "titulo_original": n["titulo"],
-            "resumo": resumo_pt,
-            "link": n["link"],
-            "adicionado_em": datetime.now(timezone.utc).isoformat(),
-        })
-        time.sleep(0.5)
+    if pendentes:
+        print(f"  -> {len(pendentes)} notícia(s) na fila de tradução.")
+    publicadas_agora = processar_pendentes(pendentes)
 
-    # Acumula: notícias novas vão para o TOPO da lista (mais recentes primeiro),
-    # seguidas das que já existiam. Nada é removido.
+    # Acumula: as recém-traduzidas vão para o TOPO da lista publicada (mais recentes
+    # primeiro), seguidas das que já existiam. Nada publicado é removido.
     total_antes = len(noticias_existentes)
-    lista_final = traduzidas_novas + noticias_existentes
+    lista_final = publicadas_agora + noticias_existentes
     total_agora = len(lista_final)
 
-    verificar_aviso_volume(controle, total_antes, total_agora)
+    if publicadas_agora:
+        verificar_aviso_volume(controle, total_antes, total_agora)
 
+    agora = datetime.now(timezone.utc).isoformat()
     saida = {
-        "atualizado_em": datetime.now(timezone.utc).isoformat(),
-        "ultima_verificacao": datetime.now(timezone.utc).isoformat(),
+        "atualizado_em": agora if publicadas_agora else dados_existentes.get("atualizado_em", agora),
+        "ultima_verificacao": agora,
         "fonte": URL_NOTICIAS,
         "palavras_chave": PALAVRAS_CHAVE,
         "total_noticias": total_agora,
         "noticias": lista_final,
+        "pendentes": pendentes,
         "controle": controle,
     }
 
@@ -370,8 +507,10 @@ def main():
         encoding="utf-8",
     )
     print(f"\nJSON atualizado: {ARQUIVO_SAIDA}")
-    print(f"  -> {len(novas)} notícia(s) nova(s) adicionada(s).")
-    print(f"  -> {total_agora} notícia(s) no total (acumulado).")
+    print(f"  -> {len(novas)} notícia(s) nova(s) encontrada(s) nesta execução.")
+    print(f"  -> {len(publicadas_agora)} notícia(s) traduzida(s) e publicada(s) agora.")
+    print(f"  -> {len(pendentes)} notícia(s) ainda pendente(s) de tradução (não publicadas).")
+    print(f"  -> {total_agora} notícia(s) publicadas no total (acumulado).")
 
 
 if __name__ == "__main__":
