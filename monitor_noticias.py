@@ -53,6 +53,7 @@ PALAVRAS_CHAVE = [
 "leo xiv",
 "LGBT",
 "masonic",
+"naked",
 "Panentheism",
 "pope leo",
 "Postconciliar Rome",
