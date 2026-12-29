@@ -1,6 +1,6 @@
 {
   "atualizado_em": "2026-12-26T16:13:06.409949+00:00",
-  "ultima_verificacao": "2026-12-26T16:13:06.409949+00:00",
+  "ultima_verificacao": "2026-12-29T16:57:06.470975+00:00",
   "fonte": "https://www.complicitclergy.com/news/",
   "palavras_chave": [
     "abortion",
@@ -1710,7 +1710,7 @@
   ],
   "pendentes": [],
   "controle": {
-    "bloqueios_consecutivos": 9,
+    "bloqueios_consecutivos": 10,
     "ultimo_aviso_volume": 0
   }
 }
